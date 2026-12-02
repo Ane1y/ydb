@@ -28,7 +28,7 @@ struct TQueryCacheEntryV2 {
     ui64 BodyBytes = 0;
 
     ui64 Size() const { return BodyBytes + ReplayMessage.size(); }
-    ui64 SnapshotBytes() const { return Record.GetPreCboEntry() ? BodyBytes : 0; }
+    ui64 SnapshotBytes() const { return Record.GetSource() ? BodyBytes : 0; }
 };
 
 class TKqpQueryCacheV2 final
@@ -52,7 +52,7 @@ public:
 
     TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) override {
         Y_ENSURE(result->Query);
-        YQL_ENSURE(result->PreparedQuery);
+        YQL_ENSURE(result->PreparedQuery || (result->PrepareMetadata && write.Snapshot));
         auto fresh = MakeEntry(result, write.Snapshot, write.ClientDeliveries);
         const TInstant now = Now();
 
@@ -63,7 +63,7 @@ public:
             return !write.ExpectedSnapshot || entry.Record.MatchesSnapshot(*write.ExpectedSnapshot);
         };
         const auto sameSnapshot = [&](const TQueryCacheEntryV2& entry) {
-            const auto* previous = entry.Record.GetPreCboEntry();
+            const auto* previous = entry.Record.GetSource();
             return write.Snapshot && previous && previous->Snapshot == write.Snapshot && previous->Info->Query == *result->Query;
         };
         auto* entry = FindEntryLocked(result->Uid, [&](const TQueryCacheEntryV2& entry) {
@@ -110,29 +110,34 @@ public:
         }
 
         if (entry->SnapshotBytes() > SnapshotBudget - SnapshotBytes) {
-            // Release the rejected graph after unlocking.
+            // Retire the graph outside the lock. A metadata-only PREPARE keeps its live UID
+            // and dependencies so EXECUTE can compile the saved text.
             rejected = std::move(entry->Record);
-            entry->Record = result;
-            entry->BodyBytes = result->PreparedQuery->ByteSize();
+            if (result->PreparedQuery) {
+                entry->Record = result;
+                entry->BodyBytes = result->PreparedQuery->ByteSize();
+            } else {
+                entry->Record = TQueryCacheSource{rejected.GetSource()->Info, nullptr};
+                entry->BodyBytes = 0;
+            }
         }
         CacheBytes += entry->Size();
         SnapshotBytes += entry->SnapshotBytes();
         return {.Record = entry->Record, .Inserted = inserted, .Evicted = evicted};
     }
 
-    void CountSnapshotAccesses(const TString& uid, const TQueryCacheEntryToken& source, TPlanDeliveries deliveries) override {
-        if (!deliveries.Count) {
-            return;
-        }
+    bool CountSourceAccesses(const TString& uid, const TQueryCacheEntryToken& source, TPlanDeliveries deliveries) override {
         const TInstant now = Now();
         TDropped dropped;
         TGuard<TAdaptiveLock> guard(Lock);
         auto* entry = FindEntryLocked(uid, [&](const TQueryCacheEntryV2& entry) {
-            return deliveries.RefreshTtl && entry.Record.MatchesSnapshot(source);
+            return deliveries.Count && deliveries.RefreshTtl && entry.Record.MatchesSnapshot(source);
         }, now, dropped);
-        if (entry && entry->Record.MatchesSnapshot(source)) {
-            entry->AccessCount += deliveries.Count;
+        if (!entry || !entry->Record.MatchesSnapshot(source)) {
+            return false;
         }
+        entry->AccessCount += deliveries.Count;
+        return true;
     }
 
     void MarkWarmupInsert(const TString& uid) override {
@@ -235,7 +240,7 @@ public:
         if (!entry) {
             return false;
         }
-        const bool current = entry->Record.GetPreCboEntry() ? entry->Record.MatchesSnapshot(expected)
+        const bool current = entry->Record.GetSource() ? entry->Record.MatchesSnapshot(expected)
             : entry->Record.GetPlan() == expected.lock();
         return current && EraseLocked(uid, dropped);
     }
@@ -260,7 +265,7 @@ public:
         TVector<TQueryCacheView::TEntry> out;
         out.reserve(SizeLocked());
         ForEachLocked([&](const TString&, const TQueryCacheEntryV2& entry, TInstant touchedAt) {
-            if (auto* snapshot = entry.Record.GetPreCboEntry()) {
+            if (auto* snapshot = entry.Record.GetSource()) {
                 out.push_back({snapshot->Info, touchedAt, entry.AccessCount});
             } else {
                 out.push_back({entry.Record.GetPlan(), touchedAt, entry.AccessCount});
@@ -306,13 +311,22 @@ private:
     static TQueryCacheEntryV2 MakeEntry(const TKqpCompileResult::TConstPtr& compileResult,
         const TPreCboSnapshotPtr& snapshot, ui64 accesses) {
         if (snapshot) {
-            auto info = std::make_shared<TPreCboCacheEntryInfo>(compileResult->Uid, *compileResult->Query,
+            auto info = std::make_shared<TQueryCacheSourceInfo>(compileResult->Uid, *compileResult->Query,
                 compileResult->CompiledAt, compileResult->CompilationDuration, compileResult->Issues, compileResult->CompileMeta);
-            for (const auto& table : compileResult->PreparedQuery->GetQueryTables()) {
-                info->TablePaths.push_back(table.Path);
+            if (compileResult->PrepareMetadata) {
+                info->PrepareMetadata = compileResult->PrepareMetadata;
+                info->TablePaths.assign(snapshot->TablePaths.begin(), snapshot->TablePaths.end());
+            } else {
+                auto metadata = std::make_shared<TKqpPrepareMetadata>();
+                metadata->Parameters = compileResult->PreparedQuery->GetParameters();
+                metadata->SchemaVersions = snapshot->SchemaVersions;
+                info->PrepareMetadata = std::move(metadata);
+                for (const auto& table : compileResult->PreparedQuery->GetQueryTables()) {
+                    info->TablePaths.push_back(table.Path);
+                }
             }
             return TQueryCacheEntryV2{
-                .Record = TPreCboCacheEntry{std::move(info), snapshot},
+                .Record = TQueryCacheSource{std::move(info), snapshot},
                 .AccessCount = accesses,
                 .BodyBytes = snapshot->ByteSize(),
             };
@@ -327,7 +341,7 @@ private:
     TQueryCacheEntryV2* FindByUidImpl(const TString& uid, bool promote, TInstant now, TDropped& dropped, std::optional<bool> mode = {}) {
         // A snapshot lookup only starts a compilation. Refresh its TTL on successful delivery.
         auto* entry = FindEntryLocked(uid, [promote, mode](const TQueryCacheEntryV2& entry) {
-            return promote && !entry.Record.GetPreCboEntry() && (!mode || entry.Record.GetQuery().DisablePgCompatibility() == *mode);
+            return promote && !entry.Record.GetSource() && (!mode || entry.Record.GetQuery().DisablePgCompatibility() == *mode);
         }, now, dropped);
         return entry && (!mode || entry->Record.GetQuery().DisablePgCompatibility() == *mode) ? entry : nullptr;
     }

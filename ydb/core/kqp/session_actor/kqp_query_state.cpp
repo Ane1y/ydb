@@ -105,14 +105,20 @@ void TKqpQueryState::FiilTablesAndViews(const google::protobuf::RepeatedPtrField
 std::unique_ptr<TEvTxProxySchemeCache::TEvNavigateKeySet> TKqpQueryState::BuildNavigateKeySet() {
     TableVersions.clear();
 
-    for (const auto& tx : PreparedQuery->GetPhysicalQuery().GetTransactions()) {
-        FillTables(tx);
+    if (CompileResult && CompileResult->PrepareMetadata) {
+        for (const auto& [pathId, version] : CompileResult->PrepareMetadata->SchemaVersions) {
+            TableVersions.emplace(TTableId(pathId), version);
+        }
+    } else {
+        for (const auto& tx : PreparedQuery->GetPhysicalQuery().GetTransactions()) {
+            FillTables(tx);
+        }
+        // The physical plan only names the tables it actually reads, so a query served entirely
+        // from an index leaves the table it logically reads out of the set. Take the logical
+        // tables too, otherwise a change to such a table never invalidates the compiled query.
+        FiilTablesAndViews(PreparedQuery->GetPhysicalQuery().GetTableInfos());
+        FiilTablesAndViews(PreparedQuery->GetPhysicalQuery().GetViewInfos());
     }
-    // The physical plan only names the tables it actually reads, so a query served entirely
-    // from an index leaves the table it logically reads out of the set. Take the logical
-    // tables too, otherwise a change to such a table never invalidates the compiled query.
-    FiilTablesAndViews(PreparedQuery->GetPhysicalQuery().GetTableInfos());
-    FiilTablesAndViews(PreparedQuery->GetPhysicalQuery().GetViewInfos());
 
     auto navigate = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
     navigate->DatabaseName = Database;
@@ -161,6 +167,13 @@ bool TKqpQueryState::SaveAndCheckCompileResult(TKqpCompileResult::TConstPtr comp
         ReplayMessage = *compileResult->ReplayMessageUserView;
     }
 
+    if (CompileResult->PrepareMetadata) {
+        YQL_ENSURE(GetAction() == NKikimrKqp::QUERY_ACTION_PREPARE);
+        PreparedQuery.reset();
+        const auto& params = CompileResult->PrepareMetadata->Parameters;
+        ResultParams.assign(params.begin(), params.end());
+        return true;
+    }
     YQL_ENSURE(CompileResult->PreparedQuery);
     const ui32 compiledVersion = CompileResult->PreparedQuery->GetVersion();
     YQL_ENSURE(compiledVersion == NKikimrKqp::TPreparedQuery::VERSION_PHYSICAL_V1,

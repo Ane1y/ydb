@@ -56,6 +56,7 @@ struct TEvCompileRequest: public TEventLocal<TEvCompileRequest, TKqpEvents::EvCo
     TMaybe<TKqpQueryId> Query;
     bool KeepInCache = false;
     bool IsQueryActionPrepare = false;
+    bool AcceptPrepareMetadata = false;
     // it is allowed for local event to use absolute time (TInstant) instead of time interval (TDuration)
     TInstant Deadline;
     TKqpDbCountersPtr DbCounters;

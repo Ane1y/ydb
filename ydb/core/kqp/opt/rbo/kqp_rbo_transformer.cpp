@@ -653,7 +653,12 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     // rather than replacing differently shaped result/effect tuples in place.
     output = RBO.Optimize(Roots, rboCtx);
     traceOutput.Flush();
-    AddPlans(rboCtx.ExecutionJson, rboCtx.ExplainJson);
+    if (rboCtx.CacheOutput.PreparedAtSnapshot) {
+        Y_ENSURE(KqpCtx.OptimizerInput.PrepareAtSnapshot && rboCtx.CacheOutput.CacheSnapshot);
+        output = input;
+    } else {
+        AddPlans(rboCtx.ExecutionJson, rboCtx.ExplainJson);
+    }
     return TStatus::Ok;
 } catch (const std::exception& e) {
     ctx.AddError(ExceptionToIssue(e, ctx.GetPosition(input->Pos())));

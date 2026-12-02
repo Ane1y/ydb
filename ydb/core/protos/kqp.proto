@@ -211,6 +211,8 @@ message TQueryRequest {
     optional bool ReportWmStateChanges = 44;
     // Raw internal x-ydb-mvcc-version metadata; validated by the session actor.
     optional string MvccVersion = 45;
+    // PREPARE caller consumes only the UID and parameter types.
+    optional bool AcceptPrepareMetadata = 46;
 }
 
 message TVectorIndexKmeansTreeDescription {

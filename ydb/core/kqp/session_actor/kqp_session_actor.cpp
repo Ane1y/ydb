@@ -953,6 +953,8 @@ public:
         // for extra sanity we make extra hop to the compile service, which might handle the issue better
 
         auto ev = QueryState->BuildCompileRequest(CompilationCookie, GUCSettings, std::move(query), txCtx);
+        ev->AcceptPrepareMetadata = ev->IsQueryActionPrepare && QueryState->RequestEv->Record.GetRequest().GetAcceptPrepareMetadata()
+            && !ev->CollectDiagnostics && (!QueryClassifier || QueryClassifier->GetState() != NWorkloadManager::IQueryClassifier::EState::WaitCompile);
         YDB_LOG_DEBUG("Sending CompileQuery request",
             {"marker", "KQPSA"},
             {"logPrefix", LogPrefix()},
@@ -3871,6 +3873,10 @@ public:
                 *response.AddQueryParameters() = param;
             }
 
+            if (compileResult->PrepareMetadata) {
+                YQL_ENSURE(QueryState->GetAction() == NKikimrKqp::QUERY_ACTION_PREPARE);
+                return;
+            }
             response.SetQueryPlan(preparedQuery->GetPhysicalQuery().GetQueryPlan());
             response.SetQueryAst(preparedQuery->GetPhysicalQuery().GetQueryAst());
             response.SetQueryDiagnostics(QueryState->ReplayMessage);

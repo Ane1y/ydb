@@ -657,11 +657,12 @@ private:
             Counters->ReportSqlVersion(DbCounters, *kqpResult.SqlVersion);
         }
 
-        if (status == Ydb::StatusIds::SUCCESS) {
+        auto cacheOutput = status == Ydb::StatusIds::SUCCESS && EnableNewRBO ? KqpHost->TakeOptimizerCacheOutput() : TOptimizerCacheOutput{};
+        if (status == Ydb::StatusIds::SUCCESS && !cacheOutput.PreparedAtSnapshot) {
             AddMessageToReplayLog(kqpResult.QueryPlan);
         }
 
-        ETableReadType maxReadType = ExtractMostHeavyReadType(kqpResult.QueryPlan);
+        const auto maxReadType = cacheOutput.PreparedAtSnapshot ? ETableReadType::Other : ExtractMostHeavyReadType(kqpResult.QueryPlan);
 
         auto queryType = QueryId.Settings().QueryType;
 
@@ -671,7 +672,16 @@ private:
 
         if (status == Ydb::StatusIds::SUCCESS) {
             YQL_ENSURE(kqpResult.PreparingQuery);
-            FillCompileResult(std::move(kqpResult.PreparingQuery), queryType, kqpResult.AllowCache, true);
+            if (cacheOutput.PreparedAtSnapshot) {
+                YQL_ENSURE(EnableNewRBO && OptimizerInput.PrepareAtSnapshot && cacheOutput.CacheSnapshot);
+                auto metadata = std::make_shared<TKqpPrepareMetadata>();
+                metadata->Parameters.Swap(kqpResult.PreparingQuery->MutableParameters());
+                metadata->SchemaVersions = cacheOutput.CacheSnapshot->SchemaVersions;
+                KqpCompileResult->PrepareMetadata = std::move(metadata);
+                KqpCompileResult->AllowCache = kqpResult.AllowCache;
+            } else {
+                FillCompileResult(std::move(kqpResult.PreparingQuery), queryType, kqpResult.AllowCache, true);
+            }
 
             auto now = TInstant::Now();
             auto duration = now - StartTime;
@@ -692,7 +702,7 @@ private:
             Counters->ReportCompileError(DbCounters);
         }
 
-        Reply(status == Ydb::StatusIds::SUCCESS && EnableNewRBO ? KqpHost->TakeOptimizerCacheOutput() : TOptimizerCacheOutput{});
+        Reply(std::move(cacheOutput));
     }
 
     void HandleTimeout() {

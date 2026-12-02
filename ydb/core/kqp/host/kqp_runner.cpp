@@ -525,7 +525,6 @@ private:
                 .Add(traced(CreateKqpNewRBOTransformer(OptimizeCtx, *typesCtx, std::move(rboKqpTypeAnnTransformer),
                     SessionCtx->Tables(), Cluster, sessionCtx->GetDatabase(), ActorSystem, funcRegistry, TransformCtx),
                     "Run new RBO", TCompileTraceLevels::Step), "NewRBOTransformer")
-                .Add(CreateKqpRBOCleanupTransformer(*typesCtx), "RBOCleanupTransformer")
                 .Add(CreateCompileTraceEnd(getTrace, "Optimize query", &optimization),
                     "TraceEndOptimizeQuery")
 
@@ -544,22 +543,21 @@ private:
                 funcRegistry,
                 Config)), "Compile physical query");
 
-            NewRBOTransformer = CreateCompositeGraphTransformer(
-                {
-                    TTransformStage{newRBOPhysicalOptimizeTransformer, "NewRBOPhysicalOptimize", TIssuesIds::DEFAULT_ERROR},
-                    LogStage("NewRBOPhysicalOptimize"),
-                    // TTransformStage{ newRBOPhysicalBuildTxsTransformer, "NewRBOPhysicalBuildTxs", TIssuesIds::DEFAULT_ERROR },
-                    // LogStage("NewRBOPhysicalBuildTxs"),
-                    // TTransformStage{ newRBOPhysicalBuildQueryTransformer, "NewRBOPhysicalBuildQuery", TIssuesIds::DEFAULT_ERROR },
-                    // LogStage("NewRBOPhysicalBuildQuery"),
-                    TTransformStage{CreateSaveExplainTransformerInput(*TransformCtx), "NewRBOSaveExplainTransformerInput", TIssuesIds::DEFAULT_ERROR},
-                    // TTransformStage{ newRBOPhysicalPeepholeTransformer, "NewRBOPhysicalPeephole", TIssuesIds::DEFAULT_ERROR },
-                    // LogStage("NewRBOPhysicalPeephole"),
-                    TTransformStage{newRBOCompilePhysicalQuery, "CompilePhysicalQuery", TIssuesIds::DEFAULT_ERROR},
-                    TTransformStage{newRBOPreparedExplainTransformer, "NewRBOExplainQuery", TIssuesIds::DEFAULT_ERROR}, // TODO(sk): only on stats mode or
-                    // if explain-only
-                },
-                false);
+            auto finishPhysical = CreateCompositeGraphTransformer({
+                {CreateKqpRBOCleanupTransformer(*typesCtx), "RBOCleanupTransformer", TIssuesIds::DEFAULT_ERROR},
+                LogStage("NewRBOPhysicalOptimize"),
+                {CreateSaveExplainTransformerInput(*TransformCtx), "NewRBOSaveExplainTransformerInput", TIssuesIds::DEFAULT_ERROR},
+                {newRBOCompilePhysicalQuery, "CompilePhysicalQuery", TIssuesIds::DEFAULT_ERROR},
+                {newRBOPreparedExplainTransformer, "NewRBOExplainQuery", TIssuesIds::DEFAULT_ERROR},
+            }, false);
+            auto finish = CreateChoiceGraphTransformer(
+                [ctx = TransformCtx](const TExprNode::TPtr&, TExprContext&) { return ctx->CacheOutput.PreparedAtSnapshot; },
+                {new TNullTransformer, "PreparedAtSnapshot", TIssuesIds::DEFAULT_ERROR},
+                {finishPhysical, "FinishPhysicalQuery", TIssuesIds::DEFAULT_ERROR});
+            NewRBOTransformer = CreateCompositeGraphTransformer({
+                {newRBOPhysicalOptimizeTransformer, "NewRBOPhysicalOptimize", TIssuesIds::DEFAULT_ERROR},
+                {finish, "FinishPreparation", TIssuesIds::DEFAULT_ERROR},
+            }, false);
         }
     }
 

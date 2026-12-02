@@ -456,20 +456,21 @@ public:
         YQL_ENSURE(QueryCtx->PrepareOnly);
         YQL_ENSURE(QueryCtx->PreparingQuery);
 
-        FillColumnMeta(QueryCtx->PreparingQuery->GetPhysicalQuery(), prepareResult);
-
-        // TODO: it's a const function, why do we move from class members?
         prepareResult.PreparingQuery = std::move(QueryCtx->PreparingQuery);
         prepareResult.PreparingQuery->SetText(std::move(QueryText));
         prepareResult.SqlVersion = SqlVersion;
-
-        YQL_ENSURE(prepareResult.PreparingQuery->GetVersion() == NKikimrKqp::TPreparedQuery::VERSION_PHYSICAL_V1);
-        prepareResult.QueryPlan = prepareResult.PreparingQuery->GetPhysicalQuery().GetQueryPlan();
-        prepareResult.QueryAst = prepareResult.PreparingQuery->GetPhysicalQuery().GetQueryAst();
-
         prepareResult.NeedToSplit = false;
         prepareResult.AllowCache = KeepInCache;
         prepareResult.CommandTagName = CommandTagName;
+        if (TransformCtx && TransformCtx->CacheOutput.PreparedAtSnapshot) {
+            YQL_ENSURE(TransformCtx->CacheOutput.CacheSnapshot);
+            return;
+        }
+        YQL_ENSURE(prepareResult.PreparingQuery->GetVersion() == NKikimrKqp::TPreparedQuery::VERSION_PHYSICAL_V1);
+        const auto& physical = prepareResult.PreparingQuery->GetPhysicalQuery();
+        FillColumnMeta(physical, prepareResult);
+        prepareResult.QueryPlan = physical.GetQueryPlan();
+        prepareResult.QueryAst = physical.GetQueryAst();
     }
 
 private:

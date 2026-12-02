@@ -1,15 +1,24 @@
 #pragma once
-#include <memory>
 #include <library/cpp/json/json_value.h>
 #include <util/datetime/base.h>
 #include <util/digest/multi.h>
 #include <ydb/core/kqp/common/simple/query_id.h>
 #include <ydb/core/kqp/common/simple/helpers.h>
+#include <ydb/core/protos/kqp.pb.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 #include <yql/essentials/public/issue/yql_issue.h>
+
+#include <memory>
+#include <unordered_map>
 
 namespace NKikimr::NKqp {
 
 class TPreparedQueryHolder;
+
+struct TKqpPrepareMetadata {
+    google::protobuf::RepeatedPtrField<NKikimrKqp::TParameterDescription> Parameters;
+    std::unordered_map<TPathId, ui64> SchemaVersions;
+};
 
 struct TKqpCompileResult {
     using TConstPtr = std::shared_ptr<const TKqpCompileResult>;
@@ -59,6 +68,7 @@ struct TKqpCompileResult {
     TMaybe<TString> ReplayMessageUserView;
 
     std::shared_ptr<const TPreparedQueryHolder> PreparedQuery;
+    std::shared_ptr<const TKqpPrepareMetadata> PrepareMetadata; // Metadata-only PREPARE reply.
     mutable std::atomic<ui64> UsageFrequency;
     TInstant CompiledAt = TInstant::Now();
     TDuration CompilationDuration;

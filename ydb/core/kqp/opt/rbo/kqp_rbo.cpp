@@ -239,6 +239,9 @@ TExprNode::TPtr TRuleBasedOptimizer::Optimize(const TVector<TIntrusivePtr<TOpRoo
     // TODO(anely-d): remove the test hook once RBO builds and restores real pre-CBO snapshots.
     if (NTesting::RboCacheHook && rboCtx.KqpCtx.OptimizerInput.EnableSnapshots) {
         (*NTesting::RboCacheHook)(rboCtx);
+        if (rboCtx.CacheOutput.PreparedAtSnapshot) {
+            return {};
+        }
     }
     bool needToLog = NYql::NLog::YqlLogger().NeedToLog(NYql::NLog::EComponent::CoreDq, NYql::NLog::ELevel::TRACE);
     auto& ctx = rboCtx.ExprCtx;

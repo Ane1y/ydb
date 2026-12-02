@@ -36,7 +36,7 @@ enum class EWarmupAttributionMode {
 };
 
 // Metadata retained for a resumable query, independently of its optimizer graph.
-struct TPreCboCacheEntryInfo {
+struct TQueryCacheSourceInfo {
     TString Uid;
     TKqpQueryId Query;
     TInstant CompiledAt;
@@ -44,45 +44,46 @@ struct TPreCboCacheEntryInfo {
     NYql::TIssues Issues;
     TMaybe<NJson::TJsonValue> CompileMeta;
     TVector<TString> TablePaths = {};
+    std::shared_ptr<const TKqpPrepareMetadata> PrepareMetadata = {};
 };
 
-struct TPreCboCacheEntry {
-    std::shared_ptr<const TPreCboCacheEntryInfo> Info;
-    TPreCboSnapshotPtr Snapshot;
+struct TQueryCacheSource {
+    std::shared_ptr<const TQueryCacheSourceInfo> Info;
+    TPreCboSnapshotPtr Snapshot; // Optional. A prepared UID can recompile from Info->Query.
 };
 
 class TQueryCacheRecord {
 public:
     TQueryCacheRecord() = default;
     TQueryCacheRecord(TKqpCompileResult::TConstPtr plan) : Body(std::move(plan)) {}
-    TQueryCacheRecord(TPreCboCacheEntry snapshot) : Body(std::move(snapshot)) {}
+    TQueryCacheRecord(TQueryCacheSource snapshot) : Body(std::move(snapshot)) {}
 
     TKqpCompileResult::TConstPtr GetPlan() const {
         auto* plan = std::get_if<TKqpCompileResult::TConstPtr>(&Body);
         return plan ? *plan : nullptr;
     }
 
-    const TPreCboCacheEntry* GetPreCboEntry() const {
-        return std::get_if<TPreCboCacheEntry>(&Body);
+    const TQueryCacheSource* GetSource() const {
+        return std::get_if<TQueryCacheSource>(&Body);
     }
 
     bool MatchesSnapshot(const TQueryCacheEntryToken& token) const {
-        const auto* snapshot = GetPreCboEntry();
+        const auto* snapshot = GetSource();
         return snapshot && snapshot->Info == token.lock();
     }
 
     bool HasTempTablesNameClashes(const TKqpTempTablesState::TConstPtr& tables) const;
 
-    explicit operator bool() const { return GetPreCboEntry() || GetPlan(); }
+    explicit operator bool() const { return GetSource() || GetPlan(); }
     const TKqpQueryId& GetQuery() const {
-        if (auto* snapshot = GetPreCboEntry()) {
+        if (auto* snapshot = GetSource()) {
             return snapshot->Info->Query;
         }
         return *std::get<TKqpCompileResult::TConstPtr>(Body)->Query;
     }
 
 private:
-    std::variant<TKqpCompileResult::TConstPtr, TPreCboCacheEntry> Body;
+    std::variant<TKqpCompileResult::TConstPtr, TQueryCacheSource> Body;
 };
 
 // A UID selects a prepared query. Otherwise the normalized query is the lookup key.
@@ -146,7 +147,7 @@ struct TQueryCachePublication {
 class TQueryCacheView {
 public:
     struct TEntry {
-        std::variant<TKqpCompileResult::TConstPtr, std::shared_ptr<const TPreCboCacheEntryInfo>> Info;
+        std::variant<TKqpCompileResult::TConstPtr, std::shared_ptr<const TQueryCacheSourceInfo>> Info;
         TInstant LastTouched;
         std::optional<ui64> AccessCount = {};
 
@@ -207,7 +208,7 @@ public:
 
     virtual TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write = {}) = 0;
 
-    virtual void CountSnapshotAccesses(const TString&, const TQueryCacheEntryToken&, TPlanDeliveries) {}
+    virtual bool CountSourceAccesses(const TString&, const TQueryCacheEntryToken&, TPlanDeliveries) { return false; }
 
     // Idempotent; no-op once the window is closed.
     virtual void MarkWarmupInsert(const TString& uid) = 0;

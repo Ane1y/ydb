@@ -3,6 +3,7 @@
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/opt/rbo/kqp_rbo_context.h>
+#include <ydb/core/kqp/provider/yql_kikimr_provider.h>
 #include <ydb/core/kqp/ut/common/kqp_compile_cache_helpers.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
@@ -52,13 +53,24 @@ struct TSnapshotFixture {
         ServiceActor = Runtime.GetLocalServiceId(MakeKqpCompileServiceID(Runtime.GetNodeId(0)));
         RboHook = [this](TRBOContext& ctx) {
             const auto& input = ctx.KqpCtx.OptimizerInput;
-            ctx.CacheOutput.CacheSnapshot = EchoInput ? input.CacheSnapshot : Output;
-            ctx.CacheOutput.InputSnapshotInvalidated = RejectInput && bool(input.CacheSnapshot);
+            if (NextPrepareSnapshot && input.PrepareAtSnapshot) {
+                for (const auto& [key, table] : ctx.KqpCtx.Tables->GetTables()) {
+                    const auto& meta = *table.Metadata;
+                    NextPrepareSnapshot->TablePaths.push_back(key.second);
+                    NextPrepareSnapshot->SchemaVersions.emplace(TPathId(meta.PathId.OwnerId(), meta.PathId.TableId()), meta.SchemaVersion);
+                }
+                ctx.CacheOutput.CacheSnapshot = std::move(NextPrepareSnapshot);
+                ctx.CacheOutput.PreparedAtSnapshot = true;
+            } else {
+                ctx.CacheOutput.CacheSnapshot = EchoInput ? input.CacheSnapshot : Output;
+                ctx.CacheOutput.InputSnapshotInvalidated = RejectInput && bool(input.CacheSnapshot);
+            }
         };
         Observer = Runtime.AddObserver<TEvKqp::TEvCompileResponse>([this](TEvKqp::TEvCompileResponse::TPtr& ev) {
             if (ev->Recipient != ServiceActor) {
                 return;
             }
+            ++CompilerReplies;
             if (Replay) {
                 ev->Get()->ReplayMessage = Replay;
             }
@@ -76,12 +88,14 @@ struct TSnapshotFixture {
     }
 
     void Send(const TString& user = "root@builtin", TKqpTempTablesState::TConstPtr tempTables = nullptr,
-        const TString& text = Query, bool prepare = false, bool keepInCache = true) {
+        const TString& text = Query, bool prepare = false, bool acceptMetadata = false, bool keepInCache = true) {
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", user, text,
             TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY), nullptr, TGUCSettings{});
-        Runtime.Send(new IEventHandle(ServiceActor, Edge, new TEvKqp::TEvCompileRequest(Token(user), "", Nothing(),
+        auto request = MakeHolder<TEvKqp::TEvCompileRequest>(Token(user), "", Nothing(),
             std::move(query), keepInCache, prepare, TInstant::Max(), nullptr, std::make_shared<TGUCSettings>(), Nothing(),
-            std::make_shared<std::atomic<bool>>(true), Context(), {}, std::move(tempTables))));
+            std::make_shared<std::atomic<bool>>(true), Context(), NLWTrace::TOrbit{}, std::move(tempTables));
+        request->AcceptPrepareMetadata = acceptMetadata;
+        Runtime.Send(new IEventHandle(ServiceActor, Edge, request.Release()));
     }
 
     void SendByUid(const TString& uid, const TString& user = "root@builtin", bool usePessimisticLocks = false,
@@ -163,6 +177,8 @@ struct TSnapshotFixture {
     TActorId Edge;
     TActorId ServiceActor;
     TPreCboSnapshotPtr Output;
+    std::shared_ptr<NTest::TFakeSnapshot> NextPrepareSnapshot;
+    ui32 CompilerReplies = 0;
     NTesting::TRboCacheHook RboHook;
     bool EchoInput = false;
     bool RejectInput = false;
@@ -427,7 +443,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         TSnapshotFixture f(CompileCacheV2);
         for (const bool cacheable : {true, false}) {
             const TString text = cacheable ? "SELECT 41 AS queued_prepare;" : "SELECT 42 AS queued_prepare;";
-            f.Send("root@builtin", nullptr, text, /*prepare=*/false, /*keepInCache=*/false);
+            f.Send("root@builtin", nullptr, text, /*prepare=*/false, /*acceptMetadata=*/false, /*keepInCache=*/false);
             f.Hold();
             f.Send("root@builtin", nullptr, text, /*prepare=*/true);
             if (cacheable) {
@@ -572,6 +588,92 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
         f.SendByUid(uid);
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(false)->Uid, uid);
+    }
+
+    Y_UNIT_TEST(PrepareAtSnapshotServesParametersAndExecuteByUid) {
+        TSnapshotFixture f(true);
+        f.NextPrepareSnapshot = std::make_shared<NTest::TFakeSnapshot>();
+        f.Kikimr.RunCall([&] {
+            auto session = f.Kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+            const auto sql = "DECLARE $id AS Int64; SELECT name FROM `/Root/foo` WHERE id = $id;";
+            auto prepare = [&] {
+                auto result = session.PrepareDataQuery(sql).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                return result.GetQuery();
+            };
+            auto first = prepare();
+            UNIT_ASSERT(first.GetParameterTypes().contains("$id"));
+            const auto afterPrepare = f.CompilerReplies;
+            UNIT_ASSERT_VALUES_EQUAL(prepare().GetId(), first.GetId());
+            UNIT_ASSERT_VALUES_EQUAL(f.CompilerReplies, afterPrepare);
+
+            auto params = first.GetParamsBuilder().AddParam("$id").Int64(1).Build().Build();
+            auto result = first.Execute(NYdb::NTable::TTxControl::BeginTx().CommitTx(), params).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(f.CompilerReplies, afterPrepare + 1);
+            return true;
+        });
+    }
+
+    Y_UNIT_TEST(ExecuteWaitingForEarlyPrepareGetsPhysicalPlan) {
+        TSnapshotFixture f(true);
+        f.NextPrepareSnapshot = std::make_shared<NTest::TFakeSnapshot>();
+        f.Send("root@builtin", nullptr, Query, true, true);
+        f.Hold();
+        f.Send();
+        f.Release();
+        const auto prepare = f.Receive(false);
+        UNIT_ASSERT(prepare->PrepareMetadata && !prepare->PreparedQuery);
+        const auto execute = f.Receive(false);
+        UNIT_ASSERT(execute->PreparedQuery && !execute->PrepareMetadata);
+        UNIT_ASSERT_VALUES_EQUAL(execute->Uid, prepare->Uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(prepare->Uid).GetAccessCount(), 2);
+    }
+
+    Y_UNIT_TEST(QueuedExecuteUsesItsOwnExecutionKey) {
+        TSnapshotFixture f(true);
+        f.NextPrepareSnapshot = std::make_shared<NTest::TFakeSnapshot>();
+        f.Send("root@builtin", nullptr, Query, true, true);
+        f.Hold();
+        bool firstExecute = true;
+        const auto observer = f.Runtime.AddObserver<TEvKqp::TEvCompileRequest>([&](TEvKqp::TEvCompileRequest::TPtr& ev) {
+            if (ev->Recipient == f.ServiceActor && firstExecute) {
+                firstExecute = false;
+                ev->Get()->UsePessimisticLocks = true;
+            }
+        });
+        f.Send();
+        f.Send();
+        f.Release();
+        const auto prepared = f.Receive(false);
+        UNIT_ASSERT(prepared->PrepareMetadata);
+        const auto first = f.Receive(false);
+        const auto second = f.Receive(false);
+        UNIT_ASSERT(first->PreparedQuery && second->PreparedQuery);
+        UNIT_ASSERT_VALUES_UNEQUAL(first->Query->Settings().UsePessimisticLocks, second->Query->Settings().UsePessimisticLocks);
+        UNIT_ASSERT_VALUES_EQUAL(first->Uid, prepared->Uid);
+        UNIT_ASSERT_VALUES_EQUAL(second->Uid, prepared->Uid);
+    }
+
+    Y_UNIT_TEST(OversizedSnapshotCompilesFromTextOnExecute) {
+        TSnapshotFixture f(true);
+        f.NextPrepareSnapshot = std::make_shared<NTest::TFakeSnapshot>(65_MB);
+        std::weak_ptr<const TPreCboSnapshot> graph = f.NextPrepareSnapshot;
+        f.Send("root@builtin", nullptr, Query, true, true);
+        const auto prepare = f.Receive(false);
+        UNIT_ASSERT(prepare->PrepareMetadata && !prepare->PreparedQuery);
+        UNIT_ASSERT(graph.expired());
+        f.Send("root@builtin", nullptr, Query, true, true);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, prepare->Uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.CompilerReplies, 1);
+
+        f.SendByUid(prepare->Uid);
+        const auto execute = f.Receive(false);
+        UNIT_ASSERT(execute->PreparedQuery && !execute->PrepareMetadata);
+        UNIT_ASSERT_VALUES_EQUAL(execute->Uid, prepare->Uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.CompilerReplies, 2);
+        f.SendByUid(prepare->Uid);
+        UNIT_ASSERT_EQUAL(f.Receive(true), execute);
     }
 
     Y_UNIT_TEST(PrepareWithAutomaticCacheDisabled) {

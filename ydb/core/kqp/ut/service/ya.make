@@ -22,6 +22,7 @@ PEERDIR(
     library/cpp/threading/local_executor
     ydb/core/kqp
     ydb/core/kqp/opt/rbo
+    ydb/core/kqp/provider
     ydb/core/kqp/ut/common
     ydb/core/tx/columnshard/hooks/testing
     yql/essentials/sql/pg

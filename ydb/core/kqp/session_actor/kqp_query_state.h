@@ -456,7 +456,7 @@ public:
     void FiilTablesAndViews(const google::protobuf::RepeatedPtrField< ::NKqpProto::TKqpTableInfo>& infos);
 
     bool NeedCheckTableVersions() const {
-        return CompileStats.FromCache;
+        return CompileStats.FromCache && (!CompileResult->PrepareMetadata || !CompileResult->PrepareMetadata->SchemaVersions.empty());
     }
 
     TString ExtractQueryText() const {
