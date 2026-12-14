@@ -175,8 +175,6 @@ bool TKqpQueryState::SaveAndCheckCompileResult(TKqpCompileResult::TConstPtr comp
             TraceDescription = std::move(description);
         }
     }
-    const auto& params = PreparedQuery->GetParameters();
-    ResultParams.assign(params.begin(), params.end());
     return true;
 }
 

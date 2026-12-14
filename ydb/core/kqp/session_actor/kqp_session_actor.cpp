@@ -3587,9 +3587,7 @@ public:
 
         if (replyQueryParameters) {
             YQL_ENSURE(QueryState->PreparedQuery);
-            for (auto& param : QueryState->GetResultParams()) {
-                *response->AddQueryParameters() = param;
-            }
+            response->MutableQueryParameters()->CopyFrom(QueryState->PreparedQuery->GetParameters());
         }
 
         if (replyQueryId) {
@@ -3899,9 +3897,7 @@ public:
             response.SetPreparedQuery(compileResult->Uid);
 
             auto& preparedQuery = compileResult->PreparedQuery;
-            for (auto& param : QueryState->GetResultParams()) {
-                *response.AddQueryParameters() = param;
-            }
+            response.MutableQueryParameters()->CopyFrom(preparedQuery->GetParameters());
 
             response.SetQueryPlan(preparedQuery->GetPhysicalQuery().GetQueryPlan());
             response.SetQueryAst(preparedQuery->GetPhysicalQuery().GetQueryAst());

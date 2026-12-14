@@ -178,7 +178,6 @@ public:
     TPreparedQueryHolder::TConstPtr PreparedQuery;
     TString QueryTextForLogging;
     TKqpCompileResult::TConstPtr CompileResult;
-    TVector<NKikimrKqp::TParameterDescription> ResultParams;
     TKqpStatsCompile CompileStats;
     TIntrusivePtr<TKqpTransactionContext> TxCtx;
     TQueryData::TPtr QueryData;
@@ -304,10 +303,6 @@ public:
 
     std::shared_ptr<const std::map<TString, Ydb::Type>> GetQueryParameterTypes() const {
         return QueryParameterTypes;
-    }
-
-    TVector<NKikimrKqp::TParameterDescription> GetResultParams() const {
-        return ResultParams;
     }
 
     bool GetUsePublicResponseDataFormat() const {

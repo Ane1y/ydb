@@ -176,6 +176,11 @@ Y_UNIT_TEST_SUITE(KqpParams) {
         auto prepareResult = session.PrepareDataQuery(query).GetValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(prepareResult.GetStatus(), EStatus::SUCCESS, prepareResult.GetIssues().ToString());
 
+        const auto types = prepareResult.GetQuery().GetParameterTypes();
+        UNIT_ASSERT_VALUES_EQUAL(types.size(), 2);
+        UNIT_ASSERT_EQUAL(TTypeParser(types.at("$group")).GetPrimitive(), EPrimitiveType::Int32);
+        UNIT_ASSERT_EQUAL(TTypeParser(types.at("$name")).GetPrimitive(), EPrimitiveType::String);
+
         NYdb::NTable::TExecDataQuerySettings execSettings;
         execSettings.KeepInQueryCache(true);
         execSettings.CollectQueryStats(ECollectQueryStatsMode::Basic);
@@ -348,6 +353,13 @@ Y_UNIT_TEST_SUITE(KqpParams) {
 
         auto stats = NYdb::TProtoAccessor::GetProto(*result.GetStats());
         UNIT_ASSERT_VALUES_EQUAL(stats.compilation().from_cache(), false);
+
+        const auto cachedQuery = result.GetQuery();
+        UNIT_ASSERT(cachedQuery);
+        const auto types = cachedQuery->GetParameterTypes();
+        UNIT_ASSERT_VALUES_EQUAL(types.size(), 2);
+        UNIT_ASSERT_EQUAL(TTypeParser(types.at("$group")).GetPrimitive(), EPrimitiveType::Int32);
+        UNIT_ASSERT_EQUAL(TTypeParser(types.at("$name")).GetPrimitive(), EPrimitiveType::String);
 
         auto prepareResult = session.PrepareDataQuery(query).GetValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(prepareResult.GetStatus(), EStatus::SUCCESS, prepareResult.GetIssues().ToString());
